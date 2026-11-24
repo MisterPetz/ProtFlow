@@ -3,6 +3,11 @@
 import ast
 import logging
 import os
+import shlex
+import sys
+from types import ModuleType, SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -12,6 +17,7 @@ from protflow.poses import Poses
 from protflow.residues import AtomSelection, ResidueSelection
 from protflow.tools.rfd4_proteina import (
     RFD4_REMAP_RESULT_COLUMNS,
+    _run_rfd4_remap_records_with_jobstarter,
     RFD4Params,
     RFD4Proteina,
     add_source_maps_to_scores,
@@ -21,6 +27,8 @@ from protflow.tools.rfd4_proteina import (
     selection_to_contig,
     selection_to_query,
 )
+
+from protflow.tools.runners_auxiliary_scripts.rfd4_remap_motifs import build_provenance_record
 
 
 # --------------------------------------------------------------------------- #
@@ -358,9 +366,14 @@ def test_write_cmd_rejects_reserved_options():
         _runner().write_cmd(in_spec="/s.yaml", out_dir="/o", options="num_replicates=5")
 
 
-def test_write_cmd_rejects_argparse_style_options():
-    with pytest.raises(ValueError):
-        _runner().write_cmd(in_spec="/s.yaml", out_dir="/o", options="--inputs x")
+def test_write_cmd_passes_hydra_config_flags_and_overrides_verbatim():
+    options = "--config-path '/path with spaces/ts1' --config-name run hydra.verbose=true"
+    cmd = _runner().write_cmd(in_spec="/s.yaml", out_dir="/o", options=options)
+
+    assert cmd.startswith(f"rfd4-generate {options} inputs=")
+    assert shlex.split(cmd)[1:6] == [
+        "--config-path", "/path with spaces/ts1", "--config-name", "run", "hydra.verbose=true",
+    ]
 
 
 def test_setup_run_writes_one_spec_per_job_with_disjoint_design_keys(tmp_path):
@@ -394,6 +407,11 @@ def test_setup_run_writes_one_spec_per_job_with_disjoint_design_keys(tmp_path):
     run_dirs = [cmd.split("hydra.run.dir=")[1].split()[0] for cmd in cmds]
     assert len(set(run_dirs)) == 2
 
+    # RFD4's metric filenames are fixed, so its output directories must differ too.
+    output_dirs = [next(arg.split("=", 1)[1] for arg in shlex.split(cmd)
+                        if arg.startswith("out_dir=")) for cmd in cmds]
+    assert output_dirs == [str(tmp_path / "outputs" / f"batch{i}") for i in range(2)]
+
     # design keys must be plain strings; split_list routes through numpy.array_split
     # and yaml.SafeDumper cannot represent numpy.str_
     assert all(type(key) is str for key in keys)  # noqa: E721 - exact type matters here
@@ -419,6 +437,35 @@ def test_setup_run_offsets_the_seed_per_job(tmp_path):
     assert seeds == [1234, 1235]
 
 
+def test_setup_run_rejects_changed_assignments_before_rewriting_specs(tmp_path):
+    params = RFD4Params(poses=_poses(tmp_path, n=4))
+    design_keys = [(key, key) for key in params]
+    kwargs = dict(params=params, input_dir=str(tmp_path / "inputs"),
+                  output_dir=str(tmp_path / "outputs"), work_dir=str(tmp_path))
+    runner = _runner()
+    runner.setup_run(**kwargs, design_keys=design_keys, n_jobs=2)
+    # An interrupted job has already produced one design.
+    original = _write_generated_cif(tmp_path / "outputs/batch0/inference_samples", "target_0_0")
+    specs = {path.name: path.read_bytes() for path in (tmp_path / "inputs").glob("*.yaml")}
+
+    with pytest.raises(RuntimeError, match="batch assignments changed"):
+        runner.setup_run(**kwargs, design_keys=design_keys, n_jobs=1, skip_existing=True)
+
+    assert {path.name: path.read_bytes() for path in (tmp_path / "inputs").glob("*.yaml")} == specs
+    assert original.read_text() == "data_design\n#\n"
+
+
+def test_setup_run_allows_unchanged_assignments(tmp_path):
+    params = RFD4Params(poses=_poses(tmp_path, n=4))
+    kwargs = dict(params=params, design_keys=[(key, key) for key in params],
+                  input_dir=str(tmp_path / "inputs"), output_dir=str(tmp_path / "outputs"),
+                  work_dir=str(tmp_path), seed=1234)
+    runner = _runner()
+    original_cmds = runner.setup_run(**kwargs, n_jobs=2, skip_existing=True)
+    _write_generated_cif(tmp_path / "outputs/batch0/inference_samples", "target_0_0")
+    assert runner.setup_run(**kwargs, n_jobs=2, skip_existing=True) == original_cmds
+
+
 # --------------------------------------------------------------------------- #
 #                             score collection                                 #
 # --------------------------------------------------------------------------- #
@@ -435,7 +482,7 @@ def _write_generated_cif(samples_dir, example_id):
 
 
 def test_collect_scores_picks_up_designs_and_normalises_descriptions(tmp_path):
-    samples = tmp_path / "outputs" / "inference_samples"
+    samples = tmp_path / "outputs" / "batch0" / "inference_samples"
     for example_id in ("target_0_0", "target_0_1"):
         _write_generated_cif(samples, example_id)
 
@@ -450,10 +497,10 @@ def test_collect_scores_picks_up_designs_and_normalises_descriptions(tmp_path):
 
 
 def test_collect_scores_merges_inline_metrics(tmp_path):
-    samples = tmp_path / "outputs" / "inference_samples"
+    samples = tmp_path / "outputs" / "batch0" / "inference_samples"
     _write_generated_cif(samples, "design_0")
 
-    metrics_dir = tmp_path / "outputs" / "inference_metrics"
+    metrics_dir = tmp_path / "outputs" / "batch0" / "inference_metrics"
     metrics_dir.mkdir(parents=True)
     pd.DataFrame([{
         "example_id": "design_0",
@@ -473,10 +520,10 @@ def test_collect_scores_merges_inline_metrics(tmp_path):
 
 
 def test_collect_scores_keeps_generation_columns_on_request(tmp_path):
-    samples = tmp_path / "outputs" / "inference_samples"
+    samples = tmp_path / "outputs" / "batch0" / "inference_samples"
     _write_generated_cif(samples, "design_0")
 
-    metrics_dir = tmp_path / "outputs" / "inference_metrics"
+    metrics_dir = tmp_path / "outputs" / "batch0" / "inference_metrics"
     metrics_dir.mkdir(parents=True)
     pd.DataFrame([{"example_id": "design_0", "generation.args.nsteps": 60}]).to_csv(
         metrics_dir / "per_example_metrics.csv", index=False
@@ -484,6 +531,55 @@ def test_collect_scores_keeps_generation_columns_on_request(tmp_path):
 
     scores = collect_scores(str(tmp_path), cif_to_pdb=False, include_scores=["generation"])
     assert scores.loc[0, "generation_args_nsteps"] == 60
+
+
+def test_collect_scores_merges_metrics_from_separate_batches(tmp_path):
+    for i in range(2):
+        directory = tmp_path / "outputs" / f"batch{i}"
+        _write_generated_cif(directory / "inference_samples", f"design_{i}_0")
+        metrics_dir = directory / "inference_metrics"
+        metrics_dir.mkdir()
+        pd.DataFrame([{
+            "example_id": f"design_{i}_0",
+            "sse_distribution.loop_fraction": 0.2 + i * 0.1,
+        }]).to_csv(metrics_dir / "per_example_metrics.csv", index=False)
+
+    scores = collect_scores(str(tmp_path), cif_to_pdb=False).set_index("description")
+
+    assert sorted(scores.index) == ["design_0_0", "design_1_0"]
+    assert scores["sse_distribution_loop_fraction"].tolist() == pytest.approx([0.2, 0.3])
+    assert all(os.path.isfile(path) for path in scores["location"])
+    assert all(os.path.isfile(path) for path in scores["cif_location"])
+
+
+def test_collect_scores_rejects_duplicate_structures_before_writing(tmp_path):
+    first = _write_generated_cif(tmp_path / "outputs/batch0/inference_samples", "design_0")
+    second = _write_generated_cif(tmp_path / "outputs/batch1/inference_samples", "design_0")
+    second.write_text("data_newer_design\n")
+    poses_dir = tmp_path / "outputs/poses"
+    poses_dir.mkdir()
+    normalized = poses_dir / "design_0.cif"
+    normalized.write_text("previous collection\n")
+
+    with pytest.raises(RuntimeError, match="duplicate design IDs.*design_0"):
+        collect_scores(str(tmp_path), cif_to_pdb=False)
+
+    assert normalized.read_text() == "previous collection\n"
+    assert first.read_text() == "data_design\n#\n"
+
+
+def test_collect_scores_rejects_duplicate_metrics_before_copying(tmp_path):
+    _write_generated_cif(tmp_path / "outputs/batch0/inference_samples", "design_0")
+    for i, score in enumerate([0.1, 0.9]):
+        metrics_dir = tmp_path / "outputs" / f"batch{i}" / "inference_metrics"
+        metrics_dir.mkdir(parents=True)
+        pd.DataFrame([{"example_id": "design_0", "score": score}]).to_csv(
+            metrics_dir / "per_example_metrics.csv", index=False
+        )
+
+    with pytest.raises(RuntimeError, match="duplicate design IDs.*design_0"):
+        collect_scores(str(tmp_path), cif_to_pdb=False)
+    assert not (tmp_path / "outputs/poses").exists()
 
 
 def test_collect_scores_returns_empty_frame_without_outputs(tmp_path):
@@ -614,3 +710,174 @@ def test_cleanup_removes_renumbered_and_remap_directories(tmp_path):
         (tmp_path / name).mkdir()
     _runner()._cleanup_previous_outputs(work_dir=str(tmp_path))
     assert not any((tmp_path / name).exists() for name in names)
+
+
+class ProvenanceTests(TestCase):
+    def record(self, sources, conditioned, chains, residues, input_index_map=None):
+        array = SimpleNamespace(chain_id=chains, res_id=residues)
+        annotations = ModuleType("rfproteina.utils.standard_annotations")
+        for name, value in {"SA_SRC": sources, "SA_CRDSRC": conditioned,
+                            "SA_IDXGRPSRC": None, "SA_UII": None}.items():
+            setattr(annotations, name, SimpleNamespace(annotation=lambda _, value=value: value))
+        parser = ModuleType("atomworks.io.parser")
+        parser.parse = lambda *_, **kwargs: {"assemblies": {"1": [array]}}
+        presets = ModuleType("rfproteina.utils.parse_presets")
+        presets.STANDARD_ANNOTATIONS_ONLY = object()
+        with patch.dict(sys.modules, {
+            "rfproteina": ModuleType("rfproteina"),
+            "rfproteina.conditions": ModuleType("rfproteina.conditions"),
+            "rfproteina.utils": ModuleType("rfproteina.utils"),
+            "rfproteina.utils.standard_annotations": annotations,
+            "rfproteina.utils.parse_presets": presets,
+            "atomworks": ModuleType("atomworks"),
+            "atomworks.io": ModuleType("atomworks.io"),
+            "atomworks.io.parser": parser,
+        }):
+            return build_provenance_record("design", "output.cif", input_index_map=input_index_map)
+
+    def test_unindexed_motif_is_mapped_when_component_sources_only_identify_ligand(self):
+        record = self.record([".", ".", "Z0"], ["A2", "A2", "Z0"], ["A", "A", "Z"], [40, 40, 0])
+        self.assertEqual(record["source_index_map"], {"A2": "A40", "Z0": "Z0"})
+        self.assertEqual(record["n_source_atoms"], 3)
+
+    def test_composes_both_annotation_sources_without_prepared_id_fallback(self):
+        record = self.record(
+            ["A1", ".", "Z0"], ["A1", "A2", "Z0"], ["B", "B", "Z"], [12, 13, 0],
+            {"A41": {"A1"}, "A42": {"A2"}, "A43": {"A3"}, "Z0": {"Z0"}},
+        )
+        self.assertEqual(record["source_index_map"], {"A41": "B12", "A42": "B13", "Z0": "Z0"})
+        poses = _poses_with_map(
+            record["source_index_map"],
+            residue_motif=ResidueSelection(["A42"]),
+            atom_motif=AtomSelection([("A", 42, "CA")]),
+        )
+        remap_rfd4_motifs(poses, ["residue_motif", "atom_motif"], "rfd4", strict=True)
+        self.assertEqual(poses.df.loc[0, "residue_motif"].to_list(), ["B13"])
+        self.assertEqual(poses.df.loc[0, "atom_motif"].to_tuple(), (("B", 13, "CA"),))
+
+    def test_duplicated_original_residue_is_ambiguous_after_composition(self):
+        record = self.record(
+            ["A1", "A2"], None, ["B", "B"], [12, 13], {"A41": {"A1", "A2"}},
+        )
+        self.assertEqual(record["source_index_map"], {})
+        self.assertEqual(record["ambiguous_source_labels"], ["A41"])
+
+
+# --------------------------------------------------------------------------- #
+#                   provenance worker environment (pre_cmd)                    #
+# --------------------------------------------------------------------------- #
+
+class _RecordingJobStarter:
+    """Jobstarter stand-in: records the commands and fakes the worker output."""
+
+    def __init__(self, max_cores: int = 2):
+        self.max_cores = max_cores
+        self.cmds: list[str] = []
+
+    def start(self, cmds, jobname, wait, output_path):  # noqa: ARG002 - signature parity
+        import json
+        import shlex
+
+        self.cmds = list(cmds)
+        for cmd in cmds:
+            tokens = shlex.split(cmd.split(";")[-1])
+            with open(tokens[tokens.index("--input_json") + 1], encoding="UTF-8") as handle:
+                records = json.load(handle)
+            payload = [{**r, **{column: {} for column in RFD4_REMAP_RESULT_COLUMNS}} for r in records]
+            with open(tokens[tokens.index("--output_json") + 1], "w", encoding="UTF-8") as handle:
+                json.dump(payload, handle)
+
+
+def _dispatch_with(tmp_path, pre_cmd):
+    """Run the provenance dispatcher against a recording jobstarter."""
+    script = tmp_path / "rfd4_remap_motifs.py"
+    script.write_text("")
+    jobstarter = _RecordingJobStarter()
+    records = [{"description": f"d{i}", "cif_location": f"d{i}.cif"} for i in range(2)]
+    results = _run_rfd4_remap_records_with_jobstarter(
+        records=records,
+        work_dir=str(tmp_path),
+        jobstarter=jobstarter,
+        python_path="/venv/bin/python",
+        script_path=str(script),
+        pre_cmd=pre_cmd,
+    )
+    assert len(results) == 2
+    return jobstarter.cmds
+
+
+def test_pre_cmd_is_prepended_to_every_provenance_worker_command(tmp_path):
+    """The worker imports atomworks, so it needs the same environment as generation."""
+    pre_cmd = "export CCD_MIRROR_PATH=/mirror"
+    cmds = _dispatch_with(tmp_path, pre_cmd)
+    assert cmds and all(cmd.startswith(f"{pre_cmd}; /venv/bin/python ") for cmd in cmds)
+
+
+def test_provenance_worker_commands_are_unchanged_without_a_pre_cmd(tmp_path):
+    cmds = _dispatch_with(tmp_path, None)
+    assert cmds and all(cmd.startswith("/venv/bin/python ") for cmd in cmds)
+
+
+def test_add_source_maps_forwards_pre_cmd_to_the_worker_dispatcher(tmp_path, monkeypatch):
+    """RFD4Proteina.run() relies on this hand-off to reach the workers."""
+    seen = {}
+
+    def fake_dispatch(records, work_dir, jobstarter, python_path=None, script_path=None, pre_cmd=None):
+        seen["pre_cmd"] = pre_cmd
+        return [
+            {**record, **{column: {} for column in RFD4_REMAP_RESULT_COLUMNS}}
+            for record in records
+        ]
+
+    monkeypatch.setattr(
+        "protflow.tools.rfd4_proteina._run_rfd4_remap_records_with_jobstarter", fake_dispatch
+    )
+    scores = pd.DataFrame([{"description": "d0", "cif_location": "d0.cif"}])
+    add_source_maps_to_scores(
+        scores=scores,
+        work_dir=str(tmp_path),
+        jobstarter=object(),
+        pre_cmd="export CCD_MIRROR_PATH=/mirror",
+    )
+    assert seen["pre_cmd"] == "export CCD_MIRROR_PATH=/mirror"
+
+
+# --------------------------------------------------------------------------- #
+#                           index layer resolution                             #
+# --------------------------------------------------------------------------- #
+
+def _poses_named(tmp_path, names):
+    poses = Poses(work_dir=str(tmp_path))
+    poses.df = pd.DataFrame({
+        "poses_description": list(names),
+        "poses": [str(tmp_path / f"{n}.cif") for n in names],
+        "input_poses": [None] * len(names),
+    })
+    return poses
+
+
+@pytest.mark.parametrize("descriptions,expected", [
+    (["t_0", "t_199"], 1),                              # plain generation
+    (["t_0_bsc1_0", "t_24_bsc1_4"], 3),                 # reward-guided beam search
+    (["t_0_bsfinal_0"], 3),                             # final-checkpoint naming
+])
+def test_index_layers_are_counted_from_the_output_descriptions(tmp_path, descriptions, expected):
+    runner = _runner()
+    poses = _poses_named(tmp_path, ["t"])
+    scores = pd.DataFrame({"description": descriptions})
+    assert runner._resolve_index_layers(poses=poses, scores=scores, default=1) == expected
+
+
+def test_unmatched_descriptions_fall_back_to_the_configured_index_layers(tmp_path):
+    runner = _runner()
+    poses = _poses_named(tmp_path, ["t"])
+    scores = pd.DataFrame({"description": ["unrelated_0"]})
+    assert runner._resolve_index_layers(poses=poses, scores=scores, default=2) == 2
+
+
+def test_mixed_index_layers_are_rejected(tmp_path):
+    runner = _runner()
+    poses = _poses_named(tmp_path, ["t"])
+    scores = pd.DataFrame({"description": ["t_0", "t_0_bsc1_0"]})
+    with pytest.raises(RuntimeError):
+        runner._resolve_index_layers(poses=poses, scores=scores, default=1)

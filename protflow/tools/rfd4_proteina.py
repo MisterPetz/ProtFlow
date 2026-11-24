@@ -2049,16 +2049,20 @@ class RFD4Proteina(Runner):
             Forwarded to ``skip_existing``.  ``False`` (default) regenerates
             every design; set ``True`` together with ``overwrite=False`` to
             resume an interrupted run from the outputs already on disk.
+            Resuming requires the original design-to-batch assignments; changes
+            to parallel job counts or design ordering that move designs between
+            batches are rejected. Use ``overwrite=True`` for a fresh run.
         options : str, optional
-            Additional ``rfd4-generate`` arguments in Hydra ``key=value``
-            format, forwarded verbatim.  Must not contain any of
+            Additional ``rfd4-generate`` arguments forwarded verbatim, including
+            Hydra ``key=value`` overrides and flags such as ``--config-path``.
+            Must not contain any of
             :data:`RFD4_RESERVED_OPTIONS`, which are set programmatically.
         update_motifs : list of str, optional
             Names of :class:`~protflow.residues.ResidueSelection` or
             :class:`~protflow.residues.AtomSelection` columns in ``poses.df``
             whose positions should be remapped from input numbering to the
             numbering of each generated structure.  The map is read from the
-            ``SA_SRC`` standard annotation that RFD4-Proteina writes into every
+            ``SA_SRC`` / ``SA_CRDSRC`` annotations that RFD4-Proteina writes into every
             output CIF, extracted in parallel by an auxiliary worker.  When
             ``None`` (default), no remapping is performed and no worker runs.
         renumber_input : bool, optional
@@ -2140,7 +2144,9 @@ class RFD4Proteina(Runner):
             If *poses* and *params* have different lengths or mismatched design
             keys, or if *options* contains a reserved Hydra key.
         RuntimeError
-            If :func:`collect_scores` returns an empty DataFrame (all jobs
+            If batch assignments change when reusing a working directory,
+            duplicate design IDs are found in structures or metrics,
+            :func:`collect_scores` returns an empty DataFrame (all jobs
             crashed or produced no output), or if
             *fail_on_missing_output_poses* is ``True`` and fewer outputs than
             expected were collected.
@@ -2222,12 +2228,16 @@ class RFD4Proteina(Runner):
         else:
             design_keys = [(key, key) for key in params]
 
-        # design key -> the structure that design was generated from, so the worker
-        # can write a renumbered copy of it
-        input_by_task = {
-            str(output_key): os.path.abspath(str(params[str(params_key)].get("input", "")))
+        # Workers need the actual condition spec to recover original numbering
+        # before composing it with provenance from the prepared RFD4 input.
+        spec_by_task = {
+            str(output_key): {**params.global_args, **params[str(params_key)]}
             for output_key, params_key in design_keys
-            if params[str(params_key)].get("input")
+        }
+        input_by_task = {
+            task: os.path.abspath(os.path.join(work_dir, "inputs", str(spec["input"])))
+            for task, spec in spec_by_task.items()
+            if spec.get("input")
         }
 
         total_designs = num_replicates * multiplex_poses
@@ -2241,6 +2251,9 @@ class RFD4Proteina(Runner):
         # scorefile reuse shortcut
         scorefile = os.path.join(work_dir, f"{self.name}_scores.{poses.storage_format}")
         if (scores := self.check_for_existing_scorefile(scorefile=scorefile, overwrite=overwrite)) is not None:
+            _check_rfd4_metric_coverage(
+                scores, _read_rfd4_metrics(os.path.join(work_dir, "outputs"), set())
+            )
             logging.info("Reusing existing scorefile: %s", scorefile)
             if update_motifs or renumber_input:
                 scores = add_source_maps_to_scores(
@@ -2251,9 +2264,12 @@ class RFD4Proteina(Runner):
                     script_path=self._rfd4_remap_worker_script(),
                     renumber_input=renumber_input,
                     input_by_task=input_by_task,
+                    spec_by_task=spec_by_task,
+                    pre_cmd=self.pre_cmd,
                 )
                 self.save_runner_scorefile(scores=scores, scorefile=scorefile)
 
+            index_layers = self._resolve_index_layers(poses=poses, scores=scores, default=index_layers)
             poses = self._merge_scores_into_poses(poses=poses, scores=scores, prefix=prefix, index_layers=index_layers)
             if update_motifs:
                 remap_rfd4_motifs(poses=poses, motifs=update_motifs, prefix=prefix, strict=strict_remap)
@@ -2327,10 +2343,13 @@ class RFD4Proteina(Runner):
                 script_path=self._rfd4_remap_worker_script(),
                 renumber_input=renumber_input,
                 input_by_task=input_by_task,
+                spec_by_task=spec_by_task,
+                pre_cmd=self.pre_cmd,
             )
 
         self.save_runner_scorefile(scores=scores, scorefile=scorefile)
 
+        index_layers = self._resolve_index_layers(poses=poses, scores=scores, default=index_layers)
         poses = self._merge_scores_into_poses(poses=poses, scores=scores, prefix=prefix, index_layers=index_layers)
         if update_motifs:
             logging.info("Remapping residue motifs %s after RFD4 run.", update_motifs)
@@ -2343,6 +2362,52 @@ class RFD4Proteina(Runner):
     def _rfd4_remap_worker_script(self) -> str:
         """Return the configured RFD4 provenance worker script path."""
         return os.path.join(str(self.script_dir), "rfd4_remap_motifs.py")
+
+    def _resolve_index_layers(self, poses: Poses, scores: pd.DataFrame, default: int) -> int:
+        """Count the index layers RFD4 actually appended to the input pose descriptions.
+
+        Plain generation appends ``_<replicate>`` (one layer), so the configured default is
+        correct. Reward-guided beam search appends ``_<replicate>_bsc<checkpoint>_<member>``
+        (three layers; the final checkpoint is named ``bsfinal``), and multiplexing adds one
+        more. Counting the layers from the collected descriptions covers every combination
+        without the caller having to declare which search settings were used.
+
+        Returns ``default`` when the descriptions cannot be matched against the poses, so a
+        naming scheme this function does not know about fails in the merge with its own
+        message rather than here.
+        """
+        if not poses or "description" not in scores.columns:
+            return default
+
+        known = set(poses.df["poses_description"])
+        layers = set()
+        for description in scores["description"]:
+            parts = str(description).split("_")
+            for n_layers in range(1, len(parts)):
+                if "_".join(parts[:-n_layers]) in known:
+                    layers.add(n_layers)
+                    break
+            else:
+                logging.warning(
+                    "Could not match RFD4 output description %r against any pose description; "
+                    "falling back to index_layers=%d.", description, default,
+                )
+                return default
+
+        if len(layers) > 1:
+            raise RuntimeError(
+                f"RFD4 output descriptions carry inconsistent numbers of index layers ({sorted(layers)}). "
+                "Merging them into poses would mix design levels."
+            )
+
+        resolved = layers.pop()
+        if resolved != default:
+            logging.info(
+                "RFD4 output descriptions carry %d index layer(s) instead of the expected %d "
+                "(beam search appends '_bsc<checkpoint>_<member>'). Using %d.",
+                resolved, default, resolved,
+            )
+        return resolved
 
     def _merge_scores_into_poses(self, poses: Poses, scores: pd.DataFrame, prefix: str, index_layers: int) -> Poses:
         """Merge collected RFD4 scores back into the active Poses object."""
@@ -2391,7 +2456,7 @@ class RFD4Proteina(Runner):
         input_dir : str
             Directory for the per-batch condition specs (``batch0.yaml``, ...).
         output_dir : str
-            Directory passed to ``rfd4-generate`` as ``out_dir``.
+            Parent of the per-batch directories passed to ``rfd4-generate``.
         work_dir : str
             Runner working directory; per-job Hydra run directories are created
             beneath it so concurrent jobs do not clobber each other's config
@@ -2415,10 +2480,36 @@ class RFD4Proteina(Runner):
 
         Notes
         -----
-        Design keys are disjoint across batches, so a shared *output_dir* cannot
-        produce colliding example ids.
+        Disjoint design keys prevent structure filename collisions, but each
+        RFD4 process writes the same per-example and aggregate metric filenames.
+        Each batch therefore needs its own output directory to prevent overwrites.
+        Existing batch assignments must match before any specs are rewritten.
         """
         batches = split_list(design_keys, n_sublists=n_jobs)
+        _check_rfd4_duplicate_ids(pd.Series([str(key) for key, _ in design_keys]), "requested design keys")
+        assignments = {
+            f"batch{i}": {str(key) for key, _ in batch}
+            for i, batch in enumerate(batches) if batch
+        }
+        previous_assignments = {}
+        for path in glob(os.path.join(input_dir, "batch[0-9]*.yaml")):
+            with open(path, encoding="UTF-8") as handle:
+                spec = yaml.safe_load(handle)
+            previous_assignments[os.path.basename(path).removesuffix(".yaml")] = {
+                str(key) for key in spec if key != "global_args"
+            }
+        output_batches = {
+            os.path.basename(path) for path in glob(os.path.join(output_dir, "batch[0-9]*"))
+            if os.path.isdir(path)
+        }
+        if (previous_assignments and previous_assignments != assignments) or (
+            output_batches - previous_assignments.keys()
+        ):
+            raise RuntimeError(
+                "RFD4 batch assignments changed or original batch specs are missing. "
+                "Resuming could duplicate designs across batch folders. Restore the original "
+                "design keys, ordering and parallel job count, or use overwrite=True for a fresh run."
+            )
 
         cmds: list[str] = []
         for i, batch in enumerate(batches):
@@ -2435,7 +2526,7 @@ class RFD4Proteina(Runner):
             cmds.append(
                 self.write_cmd(
                     in_spec=spec_path,
-                    out_dir=output_dir,
+                    out_dir=os.path.join(output_dir, f"batch{i}"),
                     hydra_run_dir=os.path.join(work_dir, "hydra_outputs", f"batch{i}"),
                     num_replicates=num_replicates,
                     batch_size=batch_size,
@@ -2494,7 +2585,8 @@ class RFD4Proteina(Runner):
         skip_existing : bool, optional
             ``skip_existing=`` value.  Default ``False``.
         options : str, optional
-            Additional Hydra ``key=value`` arguments appended verbatim.
+            Additional arguments forwarded verbatim before runner overrides,
+            including config-selection flags such as ``--config-path``.
 
         Returns
         -------
@@ -2508,16 +2600,9 @@ class RFD4Proteina(Runner):
         Raises
         ------
         ValueError
-            If *options* contains any of :data:`RFD4_RESERVED_OPTIONS`, or uses
-            ``--key value`` instead of Hydra's ``key=value`` syntax.
+            If *options* contains any of :data:`RFD4_RESERVED_OPTIONS`.
         """
         options = options or ""
-
-        if "--" in options:
-            raise ValueError(
-                "rfd4-generate is a Hydra application: every option is 'key=value', never '--key value'. "
-                f"Got options: {options}"
-            )
 
         for reserved in RFD4_RESERVED_OPTIONS:
             if re.search(rf"(^|\s){re.escape(reserved)}=", options):
@@ -2544,8 +2629,9 @@ class RFD4Proteina(Runner):
         if metrics_tags:
             tags = [metrics_tags] if isinstance(metrics_tags, str) else list(metrics_tags)
             args.append("metrics_tags='[" + ",".join(str(tag) for tag in tags) + "]'")
+        # Hydra config flags must precede the positional key=value overrides.
         if options:
-            args.append(options.strip())
+            args.insert(0, options.strip())
 
         env_prefix = f"DATA_PATH={self.data_path} " if self.data_path else ""
         return f"{env_prefix}{self.application_path} " + " ".join(args)
@@ -2596,6 +2682,7 @@ def _run_rfd4_remap_records_with_jobstarter(
     jobstarter: JobStarter,
     python_path: str | None = None,
     script_path: str | None = None,
+    pre_cmd: str | None = None,
 ) -> list[dict]:
     """
     Dispatch RFD4 provenance-extraction records through a ProtFlow jobstarter.
@@ -2620,6 +2707,12 @@ def _run_rfd4_remap_records_with_jobstarter(
     script_path : str, optional
         Explicit worker script path. Defaults to
         ``<AUXILIARY_RUNNER_SCRIPTS_DIR>/rfd4_remap_motifs.py``.
+    pre_cmd : str, optional
+        Command prepended to every worker command, exactly as for generation
+        jobs.  The worker imports ``atomworks``, which binds ``CCD_MIRROR_PATH``
+        and ``PDB_MIRROR_PATH`` at import time, so an environment that only the
+        pre-command sets up (custom CCD mirror, module loads) must be applied
+        here too, not only to ``rfd4-generate``.
 
     Returns
     -------
@@ -2667,6 +2760,8 @@ def _run_rfd4_remap_records_with_jobstarter(
         f"--output_json {shlex.quote(output_json)}"
         for input_json, output_json in zip(input_jsons, output_jsons)
     ]
+    if pre_cmd:
+        cmds = prepend_cmd(cmds=cmds, pre_cmd=pre_cmd)
     jobstarter.start(
         cmds=cmds,
         jobname="rfd4_remap_motifs",
@@ -2694,6 +2789,8 @@ def add_source_maps_to_scores(
     overwrite: bool = False,
     renumber_input: bool = False,
     input_by_task: dict | None = None,
+    pre_cmd: str | None = None,
+    spec_by_task: dict | None = None,
 ) -> pd.DataFrame:
     """
     Add RFD4 provenance columns to a scores DataFrame.
@@ -2725,6 +2822,17 @@ def add_source_maps_to_scores(
         ``{design_key: input_structure_path}``, used to find the structure each
         design came from. Rows whose ``task`` is absent are skipped with a
         warning rather than failing the run.
+    pre_cmd : str, optional
+        Command prepended to every worker command. The workers parse the
+        designed CIFs with AtomWorks, which binds ``CCD_MIRROR_PATH`` and
+        ``PDB_MIRROR_PATH`` at import time, so a custom CCD mirror set up by
+        the pre-command must be applied here as well as to generation.
+        :meth:`RFD4Proteina.run` passes its own ``pre_cmd``.
+    spec_by_task : dict, optional
+        ``{design_key: condition_spec}`` used to compose original-input to
+        prepared-input numbering with output provenance. The runner always
+        supplies this, including for multiplexed keys and cached runs. Without
+        it, this utility returns the raw prepared-input provenance labels.
 
     Returns
     -------
@@ -2760,6 +2868,13 @@ def add_source_maps_to_scores(
     unknown_tasks = []
     for description, cif_location, task in zip(scores["description"], scores["cif_location"], tasks):
         record = {"description": description, "cif_location": cif_location}
+        if spec_by_task is not None:
+            if task not in spec_by_task:
+                raise ValueError(f"No RFD4 condition spec known for task {task!r}; cannot recover original numbering.")
+            record["input_spec"] = spec_by_task[task]
+            # setup_run writes all batch condition specs under inputs/; RFD4
+            # resolves any relative input paths against that directory.
+            record["spec_dir"] = os.path.abspath(os.path.join(work_dir, "inputs"))
         if renumber_input:
             input_location = (input_by_task or {}).get(task)
             if input_location is None:
@@ -2780,6 +2895,7 @@ def add_source_maps_to_scores(
         jobstarter=jobstarter,
         python_path=python_path,
         script_path=script_path,
+        pre_cmd=pre_cmd,
     )
 
     result_by_description = {result["description"]: result for result in results}
@@ -2809,7 +2925,8 @@ def remap_rfd4_motifs(poses: Poses, motifs: list[str], prefix: str, strict: bool
     :class:`~protflow.residues.AtomSelection` columns from their original
     input-structure numbering to the corresponding positions in each generated
     structure, using the per-pose ``<prefix>_source_index_map`` built from
-    RFD4's ``SA_SRC`` annotation.
+    RFD4's ``SA_SRC`` and ``SA_CRDSRC`` annotations, composed with the original
+    to prepared-input correspondence recovered from the condition spec.
 
     The motif columns are updated **in place**, matching the convention of the
     RFdiffusion and RFdiffusion3 runners.
@@ -2971,14 +3088,39 @@ def _decompress_structure(path: str) -> str:
     return path
 
 
-def _read_rfd4_metrics(metrics_dir: str, include_scores: set[str]) -> pd.DataFrame:
+def _check_rfd4_duplicate_ids(ids: pd.Series, source: str) -> None:
+    """Reject ambiguous design IDs before structures or metrics can be combined."""
+    duplicates = ids[ids.duplicated(keep=False)].drop_duplicates()
+    if not duplicates.empty:
+        raise RuntimeError(
+            f"RFD4 duplicate design IDs in {source} (first 5): {duplicates.head(5).tolist()}. "
+            "Resolve the duplicate outputs or use overwrite=True for a fresh run."
+        )
+
+
+def _check_rfd4_metric_coverage(scores: pd.DataFrame, metrics: pd.DataFrame) -> None:
+    """Allow runs without metrics, but reject partially collected metric rows."""
+    _check_rfd4_duplicate_ids(scores["description"], "collected scores")
+    if metrics.empty:
+        return
+    missing = scores.loc[~scores["description"].isin(metrics["description"]), "description"]
+    if not missing.empty:
+        raise RuntimeError(
+            f"RFD4 metric coverage incomplete: {len(scores) - len(missing)}/{len(scores)} "
+            f"structures have metric rows. Missing {len(missing)} example IDs "
+            f"(first 5): {missing.head(5).tolist()}. "
+            "Recompute missing metrics before reusing these outputs."
+        )
+
+
+def _read_rfd4_metrics(output_dir: str, include_scores: set[str]) -> pd.DataFrame:
     """
     Read and concatenate RFD4 per-example metrics CSVs.
 
     Parameters
     ----------
-    metrics_dir : str
-        ``<out_dir>/inference_metrics`` directory.
+    output_dir : str
+        Runner's ``outputs/`` directory, containing per-batch directories.
     include_scores : set of str
         Opt-in score groups.  ``"generation"`` keeps the fully resolved
         ``generation.*`` config columns RFD4 embeds in every row.
@@ -2988,11 +3130,9 @@ def _read_rfd4_metrics(metrics_dir: str, include_scores: set[str]) -> pd.DataFra
     pandas.DataFrame
         One row per ``example_id``, with ``example_id`` renamed to
         ``description`` and ``.`` replaced by ``_`` in every metric column name.
-        Empty when no metrics were written (``metrics_tags`` unset).
+        Empty when no metrics were written.
     """
-    if not os.path.isdir(metrics_dir):
-        return pd.DataFrame()
-
+    metrics_dir = os.path.join(output_dir, "batch[0-9]*", "inference_metrics")
     csv_paths = sorted(
         glob(os.path.join(metrics_dir, "per_example_metrics.csv"))
         + glob(os.path.join(metrics_dir, "per_example_metrics_job*.csv"))
@@ -3005,10 +3145,10 @@ def _read_rfd4_metrics(metrics_dir: str, include_scores: set[str]) -> pd.DataFra
     metrics = pd.concat(frames, ignore_index=True)
 
     if "example_id" not in metrics.columns:
-        logging.warning("RFD4 metrics CSVs in %s carry no 'example_id' column; skipping metrics merge.", metrics_dir)
+        logging.warning("RFD4 metrics CSVs in %s carry no 'example_id' column; skipping metrics merge.", output_dir)
         return pd.DataFrame()
 
-    metrics = metrics.drop_duplicates(subset="example_id", keep="last")
+    _check_rfd4_duplicate_ids(metrics["example_id"], f"metrics CSVs under {output_dir}")
 
     drop = [col for col in _RFD4_METRICS_DROP_COLUMNS if col in metrics.columns]
     if "generation" not in include_scores:
@@ -3029,10 +3169,11 @@ def collect_scores(
     """
     Parse RFD4-Proteina outputs and return the canonical scores dataframe.
 
-    Scans ``<work_dir>/outputs/inference_samples/`` for designed structures,
+    Scans ``<work_dir>/outputs/batch*/inference_samples/`` for designed structures,
     decompresses any compressed outputs, optionally converts them to PDB, and
-    merges the inline metrics written to
-    ``<work_dir>/outputs/inference_metrics/`` on the RFD4 ``example_id``.
+    merges each batch's inline metrics on the RFD4 ``example_id``.
+    If metrics exist, every collected structure must have a matching metric row.
+    Duplicate structure or metric IDs are rejected before writing pose files.
 
     Parameters
     ----------
@@ -3097,7 +3238,7 @@ def collect_scores(
 
     include_set = set(include_scores or [])
     output_dir = os.path.join(work_dir, "outputs")
-    samples_dir = os.path.join(output_dir, "inference_samples")
+    samples_dir = os.path.join(output_dir, "batch[0-9]*", "inference_samples")
     poses_dir = os.path.join(output_dir, "poses")
 
     structure_paths = sorted(
@@ -3108,16 +3249,24 @@ def collect_scores(
     if not structure_paths:
         return pd.DataFrame()
 
+    descriptions = pd.Series([
+        os.path.basename(path).removesuffix(".gz").removesuffix(".zst")
+        .removesuffix(".cif").removesuffix("_generated")
+        for path in structure_paths
+    ])
+    _check_rfd4_duplicate_ids(descriptions, f"structures under {output_dir}")
+    scores = pd.DataFrame({"description": descriptions})
+    metrics = _read_rfd4_metrics(output_dir, include_set)
+    _check_rfd4_metric_coverage(scores, metrics)
+
     os.makedirs(poses_dir, exist_ok=True)
 
     rows: list[dict] = []
     intermediates: list[str] = []
-    for path in structure_paths:
+    for path, description in zip(structure_paths, descriptions):
         cif_path = _decompress_structure(path)
         if cif_path != path:
             intermediates.append(cif_path)
-
-        description = re.sub(r"_generated$", "", os.path.basename(cif_path).removesuffix(".cif"))
 
         if cif_to_pdb:
             pose_path = os.path.join(poses_dir, f"{description}.pdb")
@@ -3134,9 +3283,8 @@ def collect_scores(
 
     scores = pd.DataFrame(rows)
 
-    metrics = _read_rfd4_metrics(os.path.join(output_dir, "inference_metrics"), include_set)
     if not metrics.empty:
-        scores = scores.merge(metrics, how="left", on="description")
+        scores = scores.merge(metrics, how="left", on="description", validate="one_to_one")
 
     # 'task' is the design key; RFD4 reports it in the metrics CSV, otherwise derive it
     derived_task = scores["description"].apply(lambda desc: "_".join(desc.split("_")[:-1]))
